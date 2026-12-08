@@ -1,5 +1,6 @@
 // 中国电信（移动透明版）
 // Fix 2026-12-08：insights() 今日用量改用累计器（分量各自只累加剩余减少量，向上抖动/虚高不再清零），历史当天只增不减；无可用用量历史时预测显示「近期无用量」。
+// Fix 2026-12-08（续）：存储键按运营商隔离为 ct_*——两个小组件共用同一份存储，旧的 cm_day_used/cm_hist 会互相串数（今日同步上涨就是这么来的）。
 // 数据：IBL3ND 中国电信小组件（CT_Widget.js）——RSA 登录 appgologin.189.cn + qryImportantData
 // 布局：中国移动透明版（china-mobile-hark-merged-glass.js，Hark v23 液态玻璃风格）
 //       ——dash / ios 两种版式 × glass / classic 两种样式，布局段逐字节原样抽取，
@@ -413,11 +414,11 @@ function fmtTime(ts) {
 function getPhone(ctx) {
   const fromEnv = (ctx.env.CM_PHONENUMBER || '').trim();
   if (/^\d{11}$/.test(fromEnv)) {
-    try { ctx.storage.set('cm_phone_backup', fromEnv); } catch (e) {}
+    try { ctx.storage.set('ct_phone_backup', fromEnv); } catch (e) {}
     return fromEnv;
   }
   try {
-    const bak = (ctx.storage.get('cm_phone_backup') || '').trim();
+    const bak = (ctx.storage.get('ct_phone_backup') || '').trim();
     if (/^\d{11}$/.test(bak)) return bak;
   } catch (e) {}
   return '';
@@ -511,7 +512,7 @@ function insights(ctx, ds) {
       return { last, add: 0 }; // 剩余上升：忽略，基线不动
     };
     let acc = null;
-    try { acc = ctx.storage.getJSON('cm_day_used'); } catch (e) {}
+    try { acc = ctx.storage.getJSON('ct_day_used'); } catch (e) {}
     if (!acc || acc.date !== dayKey) {
       acc = { date: dayKey, usedMB: 0, lastG: _g, lastO: _o };
     } else {
@@ -523,14 +524,14 @@ function insights(ctx, ds) {
     }
     // 合理性上限：今日用量不可能超过套餐总量（接口偶发下探抖动也被封顶）
     if (totalMB != null && acc.usedMB > totalMB) acc.usedMB = totalMB;
-    try { ctx.storage.setJSON('cm_day_used', acc); } catch (e) {}
+    try { ctx.storage.setJSON('ct_day_used', acc); } catch (e) {}
     todayMB = Math.max(0, acc.usedMB);
   }
   // 近 7 天每日用量历史（旧 → 今天）
   const hist = [];
   if (todayMB != null) {
     let h = {};
-    try { h = ctx.storage.getJSON('cm_hist') || {}; } catch (e) {}
+    try { h = ctx.storage.getJSON('ct_hist') || {}; } catch (e) {}
     // Fix 2026-12-08: 清掉历史里超过套餐总量的脏数据（旧快照逻辑留下的虚高今日用量）
     if (totalMB != null) {
       for (const k of Object.keys(h)) {
@@ -546,7 +547,7 @@ function insights(ctx, ds) {
       if (h[k] != null) keep[k] = h[k];
       if (i <= 6) hist.push(h[k] == null ? null : h[k]);
     }
-    try { ctx.storage.setJSON('cm_hist', keep); } catch (e) {}
+    try { ctx.storage.setJSON('ct_hist', keep); } catch (e) {}
   }
   // 按近 6 天（不含今天）平均用量预测
   let forecast = { text: '用量统计中…', color: SUB };
