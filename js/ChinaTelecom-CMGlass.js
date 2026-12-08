@@ -1,4 +1,5 @@
 // 中国电信（移动透明版）
+// Fix 2026-12-08：insights() 今日用量改用累计器（分量各自只累加剩余减少量，向上抖动/虚高不再清零），历史当天只增不减；无可用用量历史时预测显示「近期无用量」。
 // 数据：IBL3ND 中国电信小组件（CT_Widget.js）——RSA 登录 appgologin.189.cn + qryImportantData
 // 布局：中国移动透明版（china-mobile-hark-merged-glass.js，Hark v23 液态玻璃风格）
 //       ——dash / ios 两种版式 × glass / classic 两种样式，布局段逐字节原样抽取，
@@ -472,23 +473,72 @@ function insights(ctx, ds) {
   const _g = toMB(ds.flow), _o = toMB(ds.otherFlow);
   const flowMB = ctx.env.CM_SHOW_USED_FLOW === 'true' ? null
     : (_g == null && _o == null ? null : (_g || 0) + (_o || 0));
+  // Fix 2026-12-08: 套餐总量上限（通用总量 + 其他总量），用于校验今日用量；总量未知时不校验
+  // 注意：ds.flow.total 是 ctFormatFlow 的 {amount, unit} 形状，不是 {number, unit}
+  const _amtMB = (d) => {
+    if (!d) return null;
+    const n = parseFloat(d.number != null ? d.number : d.amount);
+    if (!Number.isFinite(n)) return null;
+    return d.unit === 'GB' ? n * 1024 : n;
+  };
+  const _gt = _amtMB(ds.flow && ds.flow.total);
+  const _ot = (ds.otherFlow && ds.otherFlow.percent > 0 && _o != null)
+    ? _o / ds.otherFlow.percent : 0;
+  const totalMB = (_gt == null && !_ot) ? null : ((_gt || 0) + (_ot || 0));
   let todayMB = null;
   if (flowMB != null) {
-    let snap = null;
-    try { snap = ctx.storage.getJSON('cm_day_snap'); } catch (e) {}
-    // 新的一天，或流量变多（加油包/月初重置）→ 重新记起点
-    if (!snap || snap.date !== dayKey || flowMB > snap.start + 1) {
-      snap = { date: dayKey, start: flowMB };
-      try { ctx.storage.setJSON('cm_day_snap', snap); } catch (e) {}
+    // Fix 2026-12-08: 今日用量改用累计器，不再用「早上快照相减」。
+    // 旧逻辑的毛病：只要某次刷新剩余比早上快照高出 1 MB 就重记快照、今日归 0，
+    // 而接口数值是 0.01 GB 一档报的、接口偶发虚高、其他流量时有时无，
+    // 任何一次向上抖动都会把今日清零；历史每次刷新又用当前今日覆盖，
+    // 半路清零还会抹掉当天历史，导致预测永远停在「用量统计中…」。
+    // 新逻辑：分量（通用/其他）各自只累加可信的减少量；单次减少超过阈值时视为
+    // 接口抖动回落（12 月 6 日那种虚高读数回落），只重记基线、不计用量；
+    // 剩余上升（虚高/加油包/舍入）直接忽略，基线不动——这样 spike 回落时只会
+    // 计入 spike 前后真实的减少量，今日再也不会被清零。
+    // 阈值取 2 GB 与套餐总量 10% 的较大值：正常两次刷新之间的真实用量远小于它，
+    // 而 12 月 6 日那种 +154 GB 的虚高远大于它。代价：月中加油包到账后，
+    // 需等剩余用回加油前的水平才继续累计（月初重置不受影响，本来就是新的一天）。
+    // 新的一天清零重记；升级当天今日从 0 起重新累计（旧快照不可靠，不再沿用）。
+    const tolMB = totalMB != null ? Math.max(2048, totalMB * 0.1) : 2048;
+    const accStep = (cur, last) => {
+      if (cur == null) return { last, add: 0 };       // 分量缺失：不动
+      if (last == null) return { last: cur, add: 0 }; // 首次见到该分量：记基线
+      if (cur < last) {
+        const d = last - cur;
+        return d <= tolMB ? { last: cur, add: d } : { last: cur, add: 0 };
+      }
+      return { last, add: 0 }; // 剩余上升：忽略，基线不动
+    };
+    let acc = null;
+    try { acc = ctx.storage.getJSON('cm_day_used'); } catch (e) {}
+    if (!acc || acc.date !== dayKey) {
+      acc = { date: dayKey, usedMB: 0, lastG: _g, lastO: _o };
+    } else {
+      const sg = accStep(_g, acc.lastG);
+      const so = accStep(_o, acc.lastO);
+      acc.usedMB += sg.add + so.add;
+      acc.lastG = sg.last;
+      acc.lastO = so.last;
     }
-    todayMB = Math.max(0, snap.start - flowMB);
+    // 合理性上限：今日用量不可能超过套餐总量（接口偶发下探抖动也被封顶）
+    if (totalMB != null && acc.usedMB > totalMB) acc.usedMB = totalMB;
+    try { ctx.storage.setJSON('cm_day_used', acc); } catch (e) {}
+    todayMB = Math.max(0, acc.usedMB);
   }
   // 近 7 天每日用量历史（旧 → 今天）
   const hist = [];
   if (todayMB != null) {
     let h = {};
     try { h = ctx.storage.getJSON('cm_hist') || {}; } catch (e) {}
-    h[dayKey] = todayMB;
+    // Fix 2026-12-08: 清掉历史里超过套餐总量的脏数据（旧快照逻辑留下的虚高今日用量）
+    if (totalMB != null) {
+      for (const k of Object.keys(h)) {
+        if (h[k] != null && h[k] > totalMB) delete h[k];
+      }
+    }
+    // Fix 2026-12-08: 当天历史只增不减，避免半路清零抹掉已累到的用量
+    h[dayKey] = Math.max(h[dayKey] || 0, todayMB);
     const keep = {};
     for (let i = 7; i >= 0; i--) {
       const d = new Date(now.getTime() - i * 86400000);
@@ -509,6 +559,9 @@ function insights(ctx, ds) {
       forecast = days >= daysLeft
         ? { text: days > 999 ? '按近期速度 充足' : `预计够用 ${days} 天 ✓`, color: C_VOICE }
         : { text: `约 ${days} 天用完 · 早于月底`, color: C_FEE };
+    } else if (hist.some(v => v != null)) {
+      // Fix 2026-12-08: 有数据但近期无用量时说实话，别永远停在「用量统计中…」
+      forecast = { text: '近期无用量', color: SUB };
     }
   }
   return {
